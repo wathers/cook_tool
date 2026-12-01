@@ -3,6 +3,7 @@ import sqlite3
 from langchain.agents import create_agent
 from langchain.agents.structured_output import ToolStrategy
 from langchain.messages import HumanMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from cook_tool.services.llm.base_model_actory import BaseModelFactory
@@ -35,9 +36,9 @@ class LangChainService:
         return agent
 
     def chat_message_invoke(
-        self, session_id: str, question: str, imagebase64=None
+            self, session_id: str, question: str, imagebase64=None
     ) -> str | None:
-        thread_config = {"configurable": {"thread_id": session_id}}
+        thread_config: RunnableConfig = {"configurable": {"thread_id": session_id}}
         message = HumanMessage(content=question)
         if imagebase64:
             message = HumanMessage(
