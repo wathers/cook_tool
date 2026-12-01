@@ -69,4 +69,4 @@ class LangChainService:
                     },
                 ]
             )
-        return self._agent.stream(message, thread_config=thread_config)
+        return self._agent.stream(message, thread_config=thread_config, stream_mode="messages")
