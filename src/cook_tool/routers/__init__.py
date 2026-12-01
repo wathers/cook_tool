@@ -2,6 +2,6 @@
 路由模块
 导出所有路由器
 """
-from . import health
+from . import chat, health
 
-__all__ = ["health"]
+__all__ = ["chat", "health"]

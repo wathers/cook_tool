@@ -12,11 +12,6 @@ const apiClient = axios.create({
 // 请求拦截器
 apiClient.interceptors.request.use(
   (config) => {
-    // 可以在这里添加 token 等认证信息
-    // const token = localStorage.getItem('token')
-    // if (token) {
-    //   config.headers.Authorization = `Bearer ${token}`
-    // }
     return config
   },
   (error) => {
@@ -30,15 +25,11 @@ apiClient.interceptors.response.use(
     return response.data
   },
   (error) => {
-    // 统一错误处理
     if (error.response) {
-      // 服务器返回错误状态码
       console.error('API Error:', error.response.status, error.response.data)
     } else if (error.request) {
-      // 请求已发送但没有收到响应
       console.error('Network Error:', error.request)
     } else {
-      // 其他错误
       console.error('Error:', error.message)
     }
     return Promise.reject(error)
@@ -56,16 +47,39 @@ export interface PingResponse {
   message: string
 }
 
+export interface Session {
+  id: string
+  title: string
+  created_at: string
+}
+
+export interface ChatMessage {
+  role: 'user' | 'assistant'
+  content: string
+  image?: string | null
+}
+
 // ==================== API 接口 ====================
 
 export const api = {
   /** 健康检查 */
-  healthCheck: () => 
-    apiClient.get<any, HealthResponse>('/health'),
-  
+  healthCheck: () => apiClient.get<any, HealthResponse>('/health'),
+
   /** Ping 检查 */
-  ping: () => 
-    apiClient.get<any, PingResponse>('/ping'),
+  ping: () => apiClient.get<any, PingResponse>('/ping'),
+
+  /** 会话列表 */
+  listSessions: () => apiClient.get<any, { sessions: Session[] }>('/sessions'),
+
+  /** 新增会话 */
+  createSession: (title?: string) =>
+    apiClient.post<any, Session>('/sessions', { title }),
+
+  /** 查询会话历史消息 */
+  getMessages: (sessionId: string) =>
+    apiClient.get<any, { messages: ChatMessage[] }>(
+      `/sessions/${sessionId}/messages`
+    ),
 }
 
 export default apiClient

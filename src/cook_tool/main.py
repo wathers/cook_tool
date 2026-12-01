@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from cook_tool.routers import health
+from cook_tool.routers import chat, health
 
 
 @asynccontextmanager
@@ -57,8 +57,9 @@ async def welcome():
     }
 
 
-# 注册健康检查路由
+# 注册路由
 app.include_router(health.router, prefix="/api", tags=["health"])
+app.include_router(chat.router, prefix="/api", tags=["chat"])
 
 if __name__ == "__main__":
     import uvicorn

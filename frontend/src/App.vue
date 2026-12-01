@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import Home from './views/Home.vue'
+import Chat from './views/Chat.vue'
 </script>
 
 <template>
-  <Home />
+  <Chat />
 </template>
 
 <style scoped>
