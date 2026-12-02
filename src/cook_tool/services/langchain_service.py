@@ -113,6 +113,10 @@ class LangchainService:
             checkpointer=self._checkpointer,
         )
 
+    def get_agent(self):
+        if self._agent:
+            return self._agent
+
     def chat_message(
         self, session_id: str, question: str, image_base64: str = ""
     ) -> str:
