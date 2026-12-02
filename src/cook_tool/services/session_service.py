@@ -89,6 +89,31 @@ class SessionService:
 
         return success
 
+    def update_session_timestamp(self, session_id: str) -> bool:
+        """更新会话的最后活动时间
+
+        Args:
+            session_id: 会话 ID
+
+        Returns:
+            bool: 是否更新成功
+        """
+        connection = sqlite3.connect("data/checkpoint.db", check_same_thread=False)
+        cursor = connection.cursor()
+
+        now = datetime.now().isoformat()
+        cursor.execute("""
+            UPDATE session_info
+            SET updated_at = ?
+            WHERE session_id = ?
+        """, (now, session_id))
+
+        success = cursor.rowcount > 0
+        connection.commit()
+        connection.close()
+
+        return success
+
     def query_session_list(self, limit: int = 50, offset: int = 0) -> list[dict]:
         """查询会话列表
 
@@ -123,6 +148,59 @@ class SessionService:
             })
 
         return sessions
+
+    def get_session_by_id(self, session_id: str) -> Optional[dict]:
+        """根据 ID 获取单个会话信息
+
+        Args:
+            session_id: 会话 ID
+
+        Returns:
+            Optional[dict]: 会话信息，如果不存在则返回 None
+        """
+        connection = sqlite3.connect("data/checkpoint.db", check_same_thread=False)
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT session_id, title, created_at, updated_at
+            FROM session_info
+            WHERE session_id = ?
+        """, (session_id,))
+
+        row = cursor.fetchone()
+        connection.close()
+
+        if row:
+            return {
+                "session_id": row[0],
+                "title": row[1],
+                "created_at": row[2],
+                "updated_at": row[3]
+            }
+        return None
+
+    def delete_session(self, session_id: str) -> bool:
+        """删除会话
+
+        Args:
+            session_id: 会话 ID
+
+        Returns:
+            bool: 是否删除成功
+        """
+        connection = sqlite3.connect("data/checkpoint.db", check_same_thread=False)
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            DELETE FROM session_info
+            WHERE session_id = ?
+        """, (session_id,))
+
+        success = cursor.rowcount > 0
+        connection.commit()
+        connection.close()
+
+        return success
 
     def query_message_of_session(self, session_id: str) -> list[dict[str, str]]:
         """查询会话消息
