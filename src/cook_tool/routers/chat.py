@@ -6,65 +6,44 @@ from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from cook_tool.services.langchain_service import LangChainService
+from cook_tool.services.langchain_service import LangchainService
 
 router = APIRouter()
 
-# 模块级单例，进程内复用同一个 agent 与数据库连接
-service = LangChainService()
-
-
-class SessionCreate(BaseModel):
-    title: str | None = None
+# 单例 service
+service = LangchainService()
 
 
 class ChatRequest(BaseModel):
     session_id: str = Field(..., description="会话 ID")
     question: str = Field(..., description="用户提问")
-    image_base64: str | None = Field(default=None, description="图片 base64（不含 data: 前缀）")
-    image_mime: str = Field(default="image/jpeg", description="图片 MIME 类型")
+    image_base64: str = Field(default="", description="图片 base64（可选）")
 
 
 def _sse(payload: dict) -> str:
+    """格式化 SSE 消息"""
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-@router.post("/sessions")
-async def create_session(body: SessionCreate):
-    """新增会话，返回新的 session_id"""
-    return await service.create_session(body.title)
-
-
-@router.get("/sessions")
-async def list_sessions():
-    """会话列表"""
-    return {"sessions": await service.list_sessions()}
-
-
-@router.get("/sessions/{session_id}/messages")
-async def get_messages(session_id: str):
-    """查询某个会话的历史消息"""
-    messages = await service.get_session_messages(session_id)
-    return {"messages": messages}
-
-
 @router.post("/chat/stream")
-async def chat_stream(body: ChatRequest):
+def chat_stream(body: ChatRequest):
     """流式聊天，SSE 返回"""
-    async def event_generator():
+    
+    def event_generator():
         try:
-            # 首条消息时用提问更新会话标题
-            await service.ensure_session_title(body.session_id, body.question)
-
-            async for text in service.chat_message_stream(
+            # 调用同步的流式方法
+            for text in service.chat_message_stream(
                 body.session_id,
                 body.question,
                 body.image_base64,
-                body.image_mime,
             ):
                 yield _sse({"type": "text", "text": text})
+            
+            # 完成标记
             yield _sse({"type": "done"})
-        except Exception as exc:  # noqa: BLE001 - 需要把错误返回给前端展示
+            
+        except Exception as exc:
+            # 错误处理
             yield _sse({"type": "error", "message": str(exc)})
 
     return StreamingResponse(
@@ -75,3 +54,28 @@ async def chat_stream(body: ChatRequest):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.post("/chat")
+def chat(body: ChatRequest):
+    """非流式聊天（一次性返回完整结果）"""
+    result = service.chat_message(
+        body.session_id,
+        body.question,
+        body.image_base64,
+    )
+    return {"answer": result}
+
+
+@router.get("/sessions")
+def list_sessions():
+    """获取所有会话列表"""
+    # TODO: 实现会话列表获取
+    return {"sessions": []}
+
+
+@router.get("/sessions/{session_id}/messages")
+def get_messages(session_id: str):
+    """获取会话的历史消息"""
+    # TODO: 实现消息历史获取
+    return {"messages": []}

@@ -1,38 +1,48 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref } from 'vue'
-import {
-  Attachments,
-  Bubble,
-  Conversations,
-  Sender,
-  XRequest,
-} from 'ant-design-x-vue'
+import { Bubble, Conversations, Sender, Welcome, XRequest } from 'ant-design-x-vue'
+import { Button, Upload, message } from 'ant-design-vue'
 import { api, type Session } from '@/api/client'
 
 interface MsgItem {
-  key: number
+  key: string
   role: 'user' | 'ai'
   content: string
   image?: string | null
   loading?: boolean
 }
 
+interface PickedImage {
+  uid: string
+  name: string
+  dataUrl: string
+  base64: string
+  mime: string
+}
+
+const MAX_IMAGE_SIZE = 8 * 1024 * 1024
+
 const sessions = ref<Session[]>([])
 const activeKey = ref<string>('')
 const messages = ref<MsgItem[]>([])
 const inputValue = ref('')
-const fileList = ref<any[]>([])
-const loading = ref(false)
+const pendingImages = ref<PickedImage[]>([])
+const sending = ref(false)
 const loadingHistory = ref(false)
 
 let idSeed = 0
-const nextId = () => ++idSeed
+const nextId = () => `msg-${++idSeed}`
 
-// 当前流式请求实例，用于中止
-let currentRequest: any = null
+let currentRequest: { run: (p?: any) => boolean; abort: () => void } | null = null
+// 用户主动中断时，忽略随之而来的 abort 错误
+let cancelRequested = false
 
 const conversationItems = computed(() =>
   sessions.value.map((s) => ({ key: s.id, label: s.title }))
+)
+
+const canSend = computed(
+  () => (inputValue.value.trim().length > 0 || pendingImages.value.length > 0) && !sending.value
 )
 
 const bubbleItems = computed(() =>
@@ -40,38 +50,87 @@ const bubbleItems = computed(() =>
     key: m.key,
     role: m.role,
     placement: (m.role === 'user' ? 'end' : 'start') as 'end' | 'start',
+    variant: (m.role === 'user' ? 'filled' : 'outlined') as 'filled' | 'outlined',
     loading: m.loading,
-    content: renderContent(m),
+    content: messageContent(m),
   }))
 )
 
-function renderContent(m: MsgItem) {
-  if (m.image) {
-    return h('div', { class: 'msg-body' }, [
-      h('img', { src: m.image, class: 'msg-img' }),
-      m.content ? h('div', { class: 'msg-text' }, m.content) : null,
-    ])
-  }
-  return m.content
+/** 消息正文：有图片时渲染缩略图 + 文本 */
+function messageContent(m: MsgItem) {
+  if (!m.image) return m.content
+  return h('div', { class: 'msg-body' }, [
+    h('img', { src: m.image, class: 'msg-img', alt: '食材图片' }),
+    m.content ? h('div', { class: 'msg-text' }, m.content) : null,
+  ])
 }
 
-function fileToBase64(file: File): Promise<{ base64: string; mime: string }> {
+/* ---------------- 图片 ---------------- */
+
+function fileToBase64(file: File): Promise<{ base64: string; mime: string; dataUrl: string }> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => {
-      const result = String(reader.result || '')
-      const mime = result.match(/^data:(.*?);/)?.[1] || file.type || 'image/jpeg'
-      const base64 = result.slice(result.indexOf(',') + 1)
-      resolve({ base64, mime })
+      const dataUrl = String(reader.result || '')
+      const mime = dataUrl.match(/^data:(.*?);/)?.[1] || file.type || 'image/jpeg'
+      resolve({ dataUrl, mime, base64: dataUrl.slice(dataUrl.indexOf(',') + 1) })
     }
     reader.onerror = reject
     reader.readAsDataURL(file)
   })
 }
 
+/** 后端一次只接收一张图片，后选的会替换前一张 */
+async function addImage(file: File) {
+  if (!file.type.startsWith('image/')) {
+    message.warning('只能上传图片文件')
+    return
+  }
+  if (file.size > MAX_IMAGE_SIZE) {
+    message.warning('图片大小不能超过 8MB')
+    return
+  }
+  const { dataUrl, base64, mime } = await fileToBase64(file)
+  pendingImages.value = [
+    { uid: `img-${Date.now()}`, name: file.name || '图片', dataUrl, base64, mime },
+  ]
+}
+
+function removeImage(uid: string) {
+  pendingImages.value = pendingImages.value.filter((img) => img.uid !== uid)
+}
+
+/** 点击回形针选图：返回 LIST_IGNORE，交给自己的预览管理，不上传到 Upload 内部列表 */
+function beforeUpload(file: File) {
+  addImage(file)
+  return Upload.LIST_IGNORE as unknown as boolean
+}
+
+/** 支持直接从剪贴板粘贴图片 */
+function handlePasteFile(files: FileList) {
+  const file = Array.from(files || [])[0]
+  if (file) addImage(file)
+}
+
+/** 支持拖拽图片到输入框 */
+function handleDrop(event: DragEvent) {
+  const file = event.dataTransfer?.files?.[0]
+  if (file) addImage(file)
+}
+
+/* ---------------- 会话 ---------------- */
+
 async function loadSessions() {
   const res = await api.listSessions()
   sessions.value = res.sessions
+}
+
+async function ensureSession(): Promise<string> {
+  if (activeKey.value) return activeKey.value
+  const session = await api.createSession()
+  sessions.value = [session, ...sessions.value.filter((s) => s.id !== session.id)]
+  activeKey.value = session.id
+  return session.id
 }
 
 async function selectSession(key: string) {
@@ -88,123 +147,152 @@ async function selectSession(key: string) {
     }))
   } catch (err) {
     console.error('加载历史消息失败:', err)
+    message.error('加载历史消息失败')
   } finally {
     loadingHistory.value = false
   }
 }
 
 async function handleCreate() {
+  if (sending.value) handleCancel()
   try {
     const session = await api.createSession()
-    sessions.value.unshift(session)
-    await selectSession(session.id)
+    sessions.value = [session, ...sessions.value.filter((s) => s.id !== session.id)]
+    activeKey.value = session.id
+    messages.value = []
+    pendingImages.value = []
+    inputValue.value = ''
   } catch (err) {
     console.error('新建会话失败:', err)
+    message.error('新建会话失败')
   }
 }
 
-function handleActiveChange(key: string) {
-  if (key && key !== activeKey.value) {
-    selectSession(key)
+function handleActiveChange(key: string | number) {
+  const next = String(key || '')
+  if (next && next !== activeKey.value) {
+    if (sending.value) handleCancel()
+    selectSession(next)
   }
 }
 
-function handleInputChange(value: string) {
-  inputValue.value = value
+/* ---------------- 发送 ---------------- */
+
+function patchAiMessage(aiKey: string, patch: Partial<MsgItem>) {
+  const msg = messages.value.find((m) => m.key === aiKey)
+  if (msg) Object.assign(msg, patch)
 }
 
-function handleAttachChange(info: any) {
-  fileList.value = info.fileList || []
-}
+function handleChunk(chunk: any, aiKey: string) {
+  const raw = typeof chunk === 'string' ? chunk : chunk?.data
+  if (!raw || raw === '[DONE]') return
+  let payload: any
+  try {
+    payload = JSON.parse(raw)
+  } catch {
+    return
+  }
+  const msg = messages.value.find((m) => m.key === aiKey)
+  if (!msg) return
 
-function handleCancel() {
-  currentRequest?.abort?.()
-  loading.value = false
-  const last = messages.value[messages.value.length - 1]
-  if (last && last.role === 'ai' && last.loading) {
-    last.loading = false
-    if (!last.content) last.content = '（已停止）'
+  switch (payload.type) {
+    case 'text':
+      msg.content = (msg.content || '') + (payload.text ?? '')
+      msg.loading = false
+      break
+    case 'done':
+      msg.loading = false
+      break
+    case 'error':
+      msg.content = (msg.content ? `${msg.content}\n` : '') + `出错了：${payload.message}`
+      msg.loading = false
+      break
   }
 }
 
 async function handleSend(text: string) {
-  if (loading.value) return
-  if (!activeKey.value) await handleCreate()
+  if (sending.value) return
+  const question = (text ?? '').trim()
+  const image = pendingImages.value[0]
+  if (!question && !image) return
 
-  const question = (text || '').trim()
-  if (!question && fileList.value.length === 0) return
-
-  let imageBase64 = ''
-  let imageMime = 'image/jpeg'
-  const file = fileList.value[0]
-  if (file?.originFileObj) {
-    const r = await fileToBase64(file.originFileObj)
-    imageBase64 = r.base64
-    imageMime = r.mime
+  let sessionId: string
+  try {
+    sessionId = await ensureSession()
+  } catch (err) {
+    console.error('创建会话失败:', err)
+    message.error('创建会话失败，请检查后端服务')
+    return
   }
-  const imageDataUrl = imageBase64
-    ? `data:${imageMime};base64,${imageBase64}`
-    : null
 
   messages.value.push({
     key: nextId(),
     role: 'user',
     content: question,
-    image: imageDataUrl,
+    image: image?.dataUrl ?? null,
   })
 
   const aiKey = nextId()
   messages.value.push({ key: aiKey, role: 'ai', content: '', loading: true })
 
-  inputValue.value = ''
-  fileList.value = []
-  loading.value = true
+  const payload = {
+    session_id: sessionId,
+    question: question || '请根据图片中的食材推荐菜谱',
+    image_base64: image?.base64 ?? '',
+    image_mime: image?.mime ?? 'image/jpeg',
+  }
 
-  currentRequest = XRequest('/api/chat/stream', {
+  inputValue.value = ''
+  pendingImages.value = []
+  sending.value = true
+
+  const request = XRequest('/api/chat/stream', {
     method: 'POST',
     manual: true,
     headers: { 'Content-Type': 'application/json' },
     callbacks: {
-      onUpdate(chunk: any) {
-        const msg = messages.value.find((m) => m.key === aiKey)
-        if (!msg) return
-        try {
-          const payload = JSON.parse(chunk.data)
-          if (payload.type === 'text') {
-            msg.content = (msg.content || '') + payload.text
-            msg.loading = false
-          } else if (payload.type === 'error') {
-            msg.content = '出错了：' + payload.message
-            msg.loading = false
-          }
-        } catch {
-          // 忽略无法解析的 chunk
+      onUpdate: (chunk: any) => handleChunk(chunk, aiKey),
+      onSuccess: () => {
+        sending.value = false
+        currentRequest = null
+        if (cancelRequested) return
+        patchAiMessage(aiKey, { loading: false })
+        if (!messages.value.find((m) => m.key === aiKey)?.content) {
+          patchAiMessage(aiKey, { content: '（没有收到回复，请重试）' })
         }
-      },
-      onSuccess() {
-        loading.value = false
         loadSessions().catch(() => {})
       },
-      onError(err: any) {
-        loading.value = false
-        const msg = messages.value.find((m) => m.key === aiKey)
-        if (msg) {
-          msg.content =
-            (msg.content ? msg.content + '\n' : '') +
-            '请求失败：' +
-            (err?.message || String(err))
-          msg.loading = false
+      onError: (err: Error) => {
+        sending.value = false
+        currentRequest = null
+        if (cancelRequested) {
+          patchAiMessage(aiKey, { loading: false })
+          return
         }
+        const msg = messages.value.find((m) => m.key === aiKey)
+        patchAiMessage(aiKey, {
+          loading: false,
+          content: `${msg?.content ? `${msg.content}\n` : ''}请求失败：${err?.message || String(err)}`,
+        })
       },
     },
-  })
+  }) as unknown as { run: (p?: any) => boolean; abort: () => void }
 
-  currentRequest.run({
-    session_id: activeKey.value,
-    question,
-    image_base64: imageBase64,
-    image_mime: imageMime,
-  })
+  cancelRequested = false
+  currentRequest = request
+  request.run(payload)
+}
+
+function handleCancel() {
+  cancelRequested = true
+  currentRequest?.abort()
+  currentRequest = null
+  sending.value = false
+  const last = [...messages.value].reverse().find((m) => m.role === 'ai')
+  if (last && last.loading) {
+    last.loading = false
+    if (!last.content) last.content = '（已停止）'
+  }
 }
 
 onMounted(async () => {
@@ -212,11 +300,10 @@ onMounted(async () => {
     await loadSessions()
     if (sessions.value.length > 0) {
       await selectSession(sessions.value[0].id)
-    } else {
-      await handleCreate()
     }
   } catch (err) {
     console.error('初始化失败:', err)
+    message.error('无法连接后端服务，请确认已启动 http://localhost:8000')
   }
 })
 </script>
@@ -224,7 +311,10 @@ onMounted(async () => {
 <template>
   <div class="chat-layout">
     <aside class="sidebar">
-      <div class="sidebar-header">Cook Tool 🍳</div>
+      <div class="sidebar-header">
+        <span class="brand">Cook Tool</span>
+        <span class="brand-emoji">🍳</span>
+      </div>
       <Conversations
         :items="conversationItems"
         :active-key="activeKey"
@@ -237,33 +327,63 @@ onMounted(async () => {
     <main class="chat-main">
       <div class="chat-bubbles">
         <div v-if="loadingHistory" class="chat-tip">加载历史消息中...</div>
-        <div v-else-if="messages.length === 0" class="chat-tip">
-          开始对话吧，可以上传食材图片让我帮你推荐菜谱～
-        </div>
-        <Bubble.List
-          v-else
-          :items="bubbleItems"
-          :auto-scroll="true"
-          class="bubble-list"
-        />
+        <Welcome
+          v-else-if="messages.length === 0"
+          variant="borderless"
+          class="chat-welcome"
+          title="今天想吃什么？"
+          description="描述你想做的菜，或上传 / 粘贴 / 拖入食材图片，我来帮你出菜谱"
+        >
+          <template #icon>
+            <span class="welcome-icon">🍲</span>
+          </template>
+        </Welcome>
+        <Bubble.List v-else :items="bubbleItems" :auto-scroll="true" class="bubble-list" />
       </div>
 
       <div class="chat-input">
-        <Attachments
-          :items="fileList"
-          :before-upload="() => false"
-          :on-change="handleAttachChange"
-          accept="image/*"
-        />
-        <Sender
-          :value="inputValue"
-          :loading="loading"
-          :on-change="handleInputChange"
-          :on-submit="handleSend"
-          :on-cancel="handleCancel"
-          placeholder="输入菜谱问题，或上传食材图片..."
-          :auto-size="{ minRows: 1, maxRows: 4 }"
-        />
+        <div class="composer" @dragover.prevent @drop.prevent="handleDrop">
+          <div v-if="pendingImages.length > 0" class="composer-attachments">
+            <div v-for="img in pendingImages" :key="img.uid" class="attachment-item">
+              <img :src="img.dataUrl" class="attachment-thumb" :alt="img.name" />
+              <button class="attachment-remove" title="移除图片" @click="removeImage(img.uid)">
+                ×
+              </button>
+            </div>
+            <span class="attachment-name">{{ pendingImages[0].name }}</span>
+          </div>
+
+          <Sender
+            id="composer-sender"
+            v-model:value="inputValue"
+            :loading="sending"
+            :send-disabled="!canSend"
+            :on-submit="handleSend"
+            :on-cancel="handleCancel"
+            :on-paste-file="handlePasteFile"
+            :auto-size="{ minRows: 1, maxRows: 6 }"
+            placeholder="输入菜谱问题，或上传食材图片..."
+            class="composer-sender"
+          >
+            <template #prefix>
+              <Upload
+                class="attach-upload"
+                accept="image/*"
+                :multiple="false"
+                :show-upload-list="false"
+                :before-upload="beforeUpload"
+              >
+                <Button type="text" shape="circle" class="attach-btn" title="上传食材图片">
+                  <span class="attach-icon">📎</span>
+                </Button>
+              </Upload>
+            </template>
+          </Sender>
+
+          <div class="composer-hint">
+            Enter 发送 · Shift + Enter 换行 · 支持上传 / 粘贴 / 拖拽食材图片
+          </div>
+        </div>
       </div>
     </main>
   </div>
@@ -274,64 +394,85 @@ onMounted(async () => {
   display: flex;
   width: 100%;
   height: 100%;
+  overflow: hidden;
+  background: #f5f6f8;
 }
 
+/* ---------- 侧边栏 ---------- */
 .sidebar {
   width: 260px;
   flex-shrink: 0;
-  background: #fff;
-  border-right: 1px solid #eee;
   display: flex;
   flex-direction: column;
+  background: #fff;
+  border-right: 1px solid #eceef1;
 }
 
 .sidebar-header {
-  padding: 16px;
-  font-size: 18px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 18px 16px;
+  font-size: 17px;
   font-weight: 600;
-  border-bottom: 1px solid #eee;
+  color: #1f2329;
+  border-bottom: 1px solid #f0f1f3;
 }
 
 .conversations {
   flex: 1;
+  min-height: 0;
   overflow: auto;
   padding: 8px;
 }
 
+/* ---------- 消息区 ---------- */
 .chat-main {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  min-width: 0;
-  background: #fff;
+  background: #f5f6f8;
 }
 
 .chat-bubbles {
   flex: 1;
-  overflow: auto;
-  padding: 24px;
+  min-height: 0;
+  padding: 24px 24px 8px;
+  display: flex;
+  flex-direction: column;
 }
 
 .bubble-list {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
   max-width: 860px;
+  width: 100%;
   margin: 0 auto;
 }
 
 .chat-tip {
-  height: 100%;
+  flex: 1;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #999;
+  color: #9aa0a6;
   font-size: 14px;
 }
 
-.chat-input {
-  border-top: 1px solid #eee;
-  padding: 12px 16px 16px;
-  max-width: 860px;
-  width: 100%;
+.chat-welcome {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   margin: 0 auto;
+  max-width: 640px;
+}
+
+.welcome-icon {
+  font-size: 44px;
+  line-height: 1;
 }
 
 .msg-body {
@@ -350,5 +491,132 @@ onMounted(async () => {
 .msg-text {
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* ---------- 输入区 ---------- */
+.chat-input {
+  padding: 8px 24px 20px;
+  background: linear-gradient(180deg, rgba(245, 246, 248, 0) 0%, #f5f6f8 40%);
+}
+
+.composer {
+  max-width: 860px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.composer-attachments {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  background: #fff;
+  border: 1px solid #eceef1;
+  border-radius: 12px;
+}
+
+.attachment-item {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.attachment-thumb {
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid #eceef1;
+  display: block;
+}
+
+.attachment-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 18px;
+  height: 18px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: 13px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.attachment-remove:hover {
+  background: rgba(0, 0, 0, 0.75);
+}
+
+.attachment-name {
+  font-size: 12px;
+  color: #8a9099;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 关键：给 Sender 明确的宽度约束，否则 textarea 会塌陷成 0 宽而无法输入 */
+.composer-sender {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  background: #fff;
+  border-radius: 14px;
+  border: 1px solid #eceef1;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+}
+
+.composer-sender:focus-within {
+  border-color: #b6c2ff;
+  box-shadow: 0 0 0 3px rgba(100, 108, 255, 0.1);
+}
+
+.composer-sender :deep(textarea) {
+  min-height: 24px;
+}
+
+.attach-btn {
+  color: #6b7280;
+}
+
+.attach-icon {
+  font-size: 17px;
+  line-height: 1;
+}
+
+.attach-upload :deep(.ant-upload) {
+  display: block;
+}
+
+.composer-hint {
+  text-align: center;
+  font-size: 12px;
+  color: #a6acb5;
+  user-select: none;
+}
+
+@media (max-width: 768px) {
+  .sidebar {
+    display: none;
+  }
+
+  .chat-input {
+    padding: 8px 12px 14px;
+  }
+
+  .chat-bubbles {
+    padding: 12px 12px 0;
+  }
+
+  .composer-hint {
+    display: none;
+  }
 }
 </style>
