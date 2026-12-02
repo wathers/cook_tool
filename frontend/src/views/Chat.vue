@@ -3,6 +3,7 @@ import { computed, h, onMounted, ref } from 'vue'
 import { Bubble, Conversations, Sender, Welcome, XRequest } from 'ant-design-x-vue'
 import { Button, Upload, message } from 'ant-design-vue'
 import { api, type Session } from '@/api/client'
+import MarkdownContent from '@/components/MarkdownContent.vue'
 
 interface MsgItem {
   key: string
@@ -38,7 +39,7 @@ let currentRequest: { run: (p?: any) => boolean; abort: () => void } | null = nu
 let cancelRequested = false
 
 const conversationItems = computed(() =>
-  sessions.value.map((s) => ({ key: s.id, label: s.title }))
+  sessions.value.map((s) => ({ key: s.session_id, label: s.title }))
 )
 
 const canSend = computed(
@@ -56,9 +57,119 @@ const bubbleItems = computed(() =>
   }))
 )
 
-/** 消息正文：有图片时渲染缩略图 + 文本 */
+/**
+ * 把后端的图片字段统一成可直接用于 <img src> 的 data URL
+ * - 已是 data:image/...;base64,... → 原样使用
+ * - 纯 base64 字符串 → 补上前缀
+ */
+function toDataUrl(raw: string, mime = 'image/jpeg'): string {
+  const value = raw.trim()
+  if (!value) return ''
+  if (value.startsWith('data:')) return value
+  return `data:${mime};base64,${value}`
+}
+
+/**
+ * 解析历史消息的 content：取出文本 + 还原图片
+ *
+ * 兼容几种常见多模态结构：
+ * - { type: 'text', text }
+ * - { type: 'context', context }（早期非流式接口用的）
+ * - { type: 'image_url', image_url: { url } } / { image_url: 'data:...' }
+ * - { type: 'image', base64, mime_type } / { source: { type: 'base64', media_type, data } }
+ */
+function parseHistoryContent(content: unknown): { text: string; image: string | null } {
+  if (typeof content === 'string') return { text: content, image: null }
+  if (!Array.isArray(content)) {
+    return { text: content == null ? '' : String(content), image: null }
+  }
+
+  const texts: string[] = []
+  let image: string | null = null
+
+  const setImage = (raw: unknown, mime?: string) => {
+    if (image || typeof raw !== 'string' || !raw.trim()) return
+    image = toDataUrl(raw, mime || 'image/jpeg')
+  }
+
+  for (const part of content) {
+    if (typeof part === 'string') {
+      texts.push(part)
+      continue
+    }
+    if (!part || typeof part !== 'object') continue
+
+    const p = part as Record<string, any>
+    switch (p.type) {
+      case 'text':
+        if (typeof p.text === 'string') texts.push(p.text)
+        break
+      case 'context':
+        if (typeof p.context === 'string') texts.push(p.context)
+        break
+      case 'image_url': {
+        const url = typeof p.image_url === 'string' ? p.image_url : p.image_url?.url
+        setImage(url)
+        break
+      }
+      case 'image': {
+        const mime = p.mime_type || p.mimeType || p.source?.media_type
+        setImage(p.base64 || p.data || p.source?.data, mime)
+        break
+      }
+      default:
+        if (typeof p.text === 'string') texts.push(p.text)
+    }
+  }
+
+  return { text: texts.filter(Boolean).join('\n'), image }
+}
+
+/**
+ * 后端历史消息形如 { human: '...' } / { ai: '...' }（LangChain message.type），
+ * 也会兼容 { role, content } 的结构
+ */
+function normalizeHistory(raw: unknown): MsgItem[] {
+  if (!Array.isArray(raw)) return []
+  return raw.map((item) => {
+    let role: 'user' | 'ai' = 'ai'
+    let content: unknown = ''
+
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const record = item as Record<string, unknown>
+      if ('role' in record || 'content' in record) {
+        role = record.role === 'user' || record.role === 'human' ? 'user' : 'ai'
+        content = record.content ?? ''
+      } else {
+        const [key] = Object.keys(record)
+        if (key) {
+          role = key === 'human' || key === 'user' ? 'user' : 'ai'
+          content = record[key]
+        }
+      }
+    } else {
+      content = item
+    }
+
+    const { text, image } = parseHistoryContent(content)
+
+    return {
+      key: nextId(),
+      role,
+      content: text,
+      image,
+    }
+  })
+}
+
+/** 消息正文：AI 消息走 Markdown 流式渲染，用户消息带图片时渲染缩略图 + 文本 */
 function messageContent(m: MsgItem) {
-  if (!m.image) return m.content
+  if (!m.image) {
+    if (m.role === 'ai') {
+      return h(MarkdownContent, { content: m.content || '', streaming: !!m.loading })
+    }
+    return m.content
+  }
   return h('div', { class: 'msg-body' }, [
     h('img', { src: m.image, class: 'msg-img', alt: '食材图片' }),
     m.content ? h('div', { class: 'msg-text' }, m.content) : null,
@@ -128,9 +239,9 @@ async function loadSessions() {
 async function ensureSession(): Promise<string> {
   if (activeKey.value) return activeKey.value
   const session = await api.createSession()
-  sessions.value = [session, ...sessions.value.filter((s) => s.id !== session.id)]
-  activeKey.value = session.id
-  return session.id
+  sessions.value = [session, ...sessions.value.filter((s) => s.session_id !== session.session_id)]
+  activeKey.value = session.session_id
+  return session.session_id
 }
 
 async function selectSession(key: string) {
@@ -139,12 +250,7 @@ async function selectSession(key: string) {
   loadingHistory.value = true
   try {
     const res = await api.getMessages(key)
-    messages.value = res.messages.map((m) => ({
-      key: nextId(),
-      role: m.role === 'user' ? 'user' : 'ai',
-      content: m.content || '',
-      image: m.image || null,
-    }))
+    messages.value = normalizeHistory(res.messages)
   } catch (err) {
     console.error('加载历史消息失败:', err)
     message.error('加载历史消息失败')
@@ -157,8 +263,8 @@ async function handleCreate() {
   if (sending.value) handleCancel()
   try {
     const session = await api.createSession()
-    sessions.value = [session, ...sessions.value.filter((s) => s.id !== session.id)]
-    activeKey.value = session.id
+    sessions.value = [session, ...sessions.value.filter((s) => s.session_id !== session.session_id)]
+    activeKey.value = session.session_id
     messages.value = []
     pendingImages.value = []
     inputValue.value = ''
@@ -299,7 +405,7 @@ onMounted(async () => {
   try {
     await loadSessions()
     if (sessions.value.length > 0) {
-      await selectSession(sessions.value[0].id)
+      await selectSession(sessions.value[0].session_id)
     }
   } catch (err) {
     console.error('初始化失败:', err)
